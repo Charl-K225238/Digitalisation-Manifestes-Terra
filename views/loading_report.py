@@ -122,6 +122,26 @@ if not df_all:
 
 df_total = pd.concat(df_all, ignore_index=True)
 
+# Lignes « Non Embarqué » (prévues mais non chargées) : exclues par défaut du
+# MASQUE / TYPE ISO, réintégrables par l'agent. Filtrées avant la sélection
+# du voyage pour que le nombre de conteneurs affiché soit celui exporté.
+if "embarque" in df_total.columns:
+    _non_emb = df_total[~df_total["embarque"]]
+    if len(_non_emb):
+        st.warning(
+            f"{len(_non_emb)} ligne(s) « Non Embarqué » exclue(s) par défaut : "
+            + ", ".join(_non_emb["n_conteneur"].astype(str).head(10))
+            + (" …" if len(_non_emb) > 10 else ""),
+            icon=":material/warning:",
+        )
+        if not st.checkbox(
+            "Inclure les lignes non embarquées",
+            value=False,
+            key="lr_inclure_non_embarques",
+            help="Cochez pour les faire figurer dans le MASQUE TCS et le TYPE ISO.",
+        ):
+            df_total = df_total[df_total["embarque"]].reset_index(drop=True)
+
 nb_ok = len(uploaded_files) - len(parse_errors)
 st.success(
     f":material/check_circle: {nb_ok} fichier(s) chargé(s) avec succès — {len(df_total)} ligne(s) au total."
