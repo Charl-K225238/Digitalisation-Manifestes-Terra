@@ -31,6 +31,7 @@ LOCODE_CITY: dict[str, str] = {
     "FRLEH": "LE HAVRE",
     "FRFOS": "FOS-SUR-MER",
     "FRBOD": "BORDEAUX",
+    "FRSET": "SÈTE",
     # Pays-Bas
     "NLAMS": "AMSTERDAM",
     "NLRTM": "ROTTERDAM",
@@ -135,6 +136,8 @@ ISO_TYPE_LABEL: dict[str, str] = {
     "L5G1": "45'HC",
     # MAFI / flat bed
     "9900": "40' MAFI",
+    # 08/12 (GRT0526) : MAFI déclaré en Type 9700 (taille 'MAFI') dans le Loading Report
+    "9700": "40' MAFI",
     "99": "40' MAFI",
     # Divers
     "22VG": "20'DRY",
@@ -254,6 +257,10 @@ _COL_ALIASES: dict[str, list[str]] = {
     "dest":       ["dest", "destination", "dest. fin", "destination finale"],
     "client":     ["client", "libellé client", "exportateur", "shipper"],
     "mouvt":      ["mouvt", "mouvement", "move", "mvt"],
+    # Statut d'embarquement : « Embarqué » / « Non Embarqué » (ligne prévue
+    # mais non chargée). Alias exact « validation » : « embarqu » capterait
+    # aussi la colonne « Embarquement » (type d'opération).
+    "validation": ["validation"],
 }
 
 
@@ -296,13 +303,20 @@ def parse_loading_report(file_bytes: bytes, filename: str) -> pd.DataFrame:
         pol (str), pod (str), destination (str), client (str)
     """
     fname = filename.lower()
-    try:
-        if fname.endswith(".xlsx"):
-            raw = pd.read_excel(io.BytesIO(file_bytes), header=None, engine="openpyxl")
-        else:
-            raw = pd.read_excel(io.BytesIO(file_bytes), header=None, engine="xlrd")
-    except Exception as e:
-        raise ValueError(f"Impossible de lire le fichier '{filename}' : fichier illisible ou format non reconnu.") from e
+    # .xls : xlrd d'abord, puis calamine en repli. Certains .xls Grimaldi
+    # sont légèrement corrompus (table SST mal formée -> AssertionError dans
+    # xlrd, ex. LOADING REPORT GRANDE TOGO GRT0526) mais lisibles par
+    # calamine, déjà utilisé pour les pré-masques (comparaison_premasque).
+    engines = ("openpyxl",) if fname.endswith(".xlsx") else ("xlrd", "calamine")
+    raw, last_err = None, None
+    for engine in engines:
+        try:
+            raw = pd.read_excel(io.BytesIO(file_bytes), header=None, engine=engine)
+            break
+        except Exception as e:  # noqa: BLE001 — on tente le moteur suivant
+            last_err = e
+    if raw is None:
+        raise ValueError(f"Impossible de lire le fichier '{filename}' : fichier illisible ou format non reconnu.") from last_err
 
     if raw.empty:
         raise ValueError(f"Le fichier '{filename}' semble vide.")
@@ -446,6 +460,12 @@ def parse_loading_report(file_bytes: bytes, filename: str) -> pd.DataFrame:
     # Client
     client = _get("client")
 
+    # Embarqué : faux seulement pour un statut explicite « Non Embarqué »
+    # (colonne absente ou vide -> embarqué, comportement historique).
+    embarque = _get("validation").apply(
+        lambda v: not v.lower().replace(" ", "").startswith("nonembarqu")
+    )
+
     result = pd.DataFrame({
         "navire":        navires,
         "voyage":        voyages,
@@ -462,6 +482,7 @@ def parse_loading_report(file_bytes: bytes, filename: str) -> pd.DataFrame:
         "pod_resolved":       pod_resolved,
         "destination_resolved": dest_resolved,
         "client":        client,
+        "embarque":      embarque,
     })
 
     # Remplissage en avant pour navire/voyage/date (souvent renseignés

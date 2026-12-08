@@ -173,9 +173,13 @@ FT_SIZE_RE = re.compile(r'(\d{2})\s*ft', re.I)
 # --- "Bebe au dos" (02/09 v7) : engin(s) porte(s) par l'unite principale du B/L,
 # identifie(s) par leur propre numero de chassis (matricule), a faire remonter
 # en ligne(s) supplementaire(s) a la suite du B/L principal.
-TRAILER_ATTACHED_RE = re.compile(r'^\+\s*(\d+)\s+TRAILER\s+ATTACHED', re.I)
-STACKED_WITH_RE = re.compile(r'S\.?T\.?B\.?\s*STACKED\s+WITH', re.I)
-STACKED_UNIT_RE = re.compile(r'^(\d+)\s*Unit', re.I)
+# 04/12 (GTA0626 Anvers) : variantes « +1 TANKTRAILER ATTACHED », « +1 FRUEHAUF TRAILER »
+# (sans ATTACHED), « +1 FRUEHAUF TRAILER ATTACHED » ; groupe 2 = marque/type avant TRAILER.
+TRAILER_ATTACHED_RE = re.compile(r'^\+\s*(\d+)\s+([A-Z][A-Z .&-]*?)?\s*TRAILERS?\b(?:\s+ATTACHED)?\s*$', re.I)
+# 04/12 : « SAID TO BE LOADED WITH » (S330679444) = engin empilé, comme S.T.B. STACKED WITH.
+STACKED_WITH_RE = re.compile(r'S\.?T\.?B\.?\s*STACKED\s+WITH|^(?:SAID\s+TO\s+BE\s+)?LOADED\s+WITH\s*:?\s*$', re.I)
+# « 1 Unit » ou, après LOADED WITH, « 1 USED MERCEDES BENZ 312 » (groupe 2 = libellé).
+STACKED_UNIT_RE = re.compile(r'^(\d+)\s*Unit|^(\d+)\s+(?:NEW|USED)\s+(.+)$', re.I)
 WITH_CH_RE = re.compile(r'With\s+CH#\s*:?\s*([A-Z0-9]+)|^CHASSIS\s*(?:NO\.?)?\s*:\s*([A-Z0-9]{5,})\s*$', re.I)
 # Année écrite au manifeste, rattachée à l'item : « MODEL YEAR 2026 » (colonne Unit No.)
 # ou « YEAR OF PRODUCTION : 2026 » / « YEAR:2026 » (description).
@@ -645,7 +649,9 @@ def parse_manifest(pdf_path, source_label, progress_cb=None):
                 r'Tractor|PACKAGE|Container|Tank|ft\.).*)$', c3, re.I)
 
             if tam:
-                pb = {"qty": int(tam.group(1)) or 1, "type_raw": "Remorque attelée",
+                _tb = (tam.group(2) or "").strip()
+                pb = {"qty": int(tam.group(1)) or 1,
+                      "type_raw": f"{_tb} TRAILER" if _tb else "Remorque attelée",
                       "weight": None, "tare": None, "cbm": None, "lm": None,
                       "chassis": [], "container_no": [], "seal_no": [],
                       "_is_container_slot": False, "_piggyback": True,
@@ -696,7 +702,8 @@ def parse_manifest(pdf_path, source_label, progress_cb=None):
             elif swm:
                 current["_awaiting_stacked_qty"] = True
             elif sum_m:
-                pb = {"qty": int(sum_m.group(1)) or 1, "type_raw": "",
+                pb = {"qty": int(sum_m.group(1) or sum_m.group(2)) or 1,
+                      "type_raw": (sum_m.group(3) or "").strip(),
                       "weight": None, "tare": None, "cbm": None, "lm": None,
                       "chassis": [], "container_no": [], "seal_no": [],
                       "_is_container_slot": False, "_piggyback": True,
@@ -889,6 +896,13 @@ def parse_manifest(pdf_path, source_label, progress_cb=None):
 _DESC_VIN_RE = re.compile(r'(?<![A-Z0-9])(?=[A-Z0-9]*[A-HJ-NPR-Z])([A-HJ-NPR-Z0-9]{17})(?![A-Z0-9])')
 
 
+# N° étiqueté dans la description : « SERIAL NO. 63W03271 », « SERIAL N° : 25250035 »,
+# « CHASSIS NO: … », « VIN: … ». Groupe 1 = ENGINE/MOTOR devant (n° moteur, exclu).
+_DESC_SERIAL_RE = re.compile(
+    r'(ENGINE\s+|MOTOR\s+)?\b(?:SERIAL|CHASSIS|VIN)\s*(?:NO\.?|NUMBER|NR\.?|N°)?\s*[:#.]?\s*'
+    r'([A-Z0-9][A-Z0-9-]{4,19})(?![A-Z0-9])')
+
+
 def _is_vin(tok: str) -> bool:
     return bool(_DESC_VIN_RE.fullmatch(tok or ""))
 
@@ -927,6 +941,18 @@ def _reconcile_chassis(rec):
         it["chassis"] = pool[:qty]
     elif not others and len(vins) < qty and pool:
         it["chassis"] = vins + pool[:qty - len(vins)]
+    # 04/12 (S330419106, CAT 773) : n° de série écrit seulement dans la description
+    # (« SERIAL NO. 63W03271 ») : complète l'item jusqu'à sa quantité, jamais au-delà.
+    if len(it["chassis"]) < qty:
+        taken = {c for i in rec["items"] for c in i.get("chassis") or []}
+        for m in _DESC_SERIAL_RE.finditer(desc):
+            tok = m.group(2).strip("-")
+            if m.group(1) or tok in taken or not re.search(r'\d', tok):
+                continue
+            it["chassis"].append(tok)
+            taken.add(tok)
+            if len(it["chassis"]) >= qty:
+                break
 
 
 def simplify_type_colis(type_raw):
