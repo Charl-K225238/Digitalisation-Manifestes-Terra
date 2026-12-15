@@ -166,3 +166,14 @@ def test_marque_remorque_par_expediteur():
     rows, points = pi.rows_from_premasque_df(_df())
     r = next(x for x in rows if x["CHÂSSIS"] == "LECK14325TACZ0366")
     assert r["MARQUE "] == ""      # expéditeur anonymisé « SHIPPER LTD » : pas de nom de constructeur
+
+
+def test_etat_usage_si_annee_anterieure():
+    import datetime
+    an = datetime.date.today().year
+    base = {"Chassis": "LZZ1CLVB8LW616358", "BL_Numero": "B1", "Poids_Unitaire_Kg": 9000, "Volume_CBM": 60,
+            "Destinataire_Nom": "X", "Marque": "SINOTRUK", "Modele": "ZZ4257V324GE1"}
+    for annee, etat_attendu, points_etat in [(an - 3, pi.ETAT_USAGE, 0), (an, pi.ETAT_NEUF, 1), ("", pi.ETAT_USAGE, 1)]:
+        rows, points = pi.build_rows([{**base, "Annee_Fabrication": annee, "Chassis": "ABC123456789XYZ"}])
+        assert rows[0]["ETAT"] == etat_attendu, annee
+        assert sum(p["colonne"] == "ETAT" for p in points) == points_etat, annee
