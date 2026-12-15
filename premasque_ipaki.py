@@ -425,7 +425,8 @@ def build_rows(veh_rows, g_bl=None, escale_ipaki="", mode_transport=""):
             point(i, JAUNE, "VOLUME", "Volume absent : classe BLItem à confirmer.")
 
         # Année puis état (décision du 23/11) : NEW écrit -> NEUF ; USED écrit -> USAGÉ ;
-        # sinon année de fabrication >= année en cours -> NEUF, plus ancienne ou inconnue -> USAGÉ.
+        # sinon année de fabrication >= année en cours -> NEUF ; plus ancienne -> USAGÉ sans point ;
+        # inconnue -> USAGÉ avec point orange.
         an_courant = datetime.date.today().year
         annee_ecrite = int(_num(r.get("Annee_Fabrication"))) if _num(r.get("Annee_Fabrication")) else ""
         if annee_ecrite and annee_ecrite > an_courant:
@@ -442,9 +443,13 @@ def build_rows(veh_rows, g_bl=None, escale_ipaki="", mode_transport=""):
         elif annee_lue and annee_lue >= an_courant:
             etat, etat_lib = "Neuf", ETAT_NEUF
             point(i, JAUNE, "ETAT", f"Aucun état écrit : NEUF car année de fabrication {annee_lue}.")
+        elif annee_lue:
+            # année connue et antérieure à l'année en cours : ne peut pas être neuf -> USAGÉ,
+            # sans point (validé par Charles le 15/12)
+            etat_lib = ETAT_USAGE
         else:
             etat_lib = ETAT_USAGE
-            point(i, ORANGE, "ETAT", "Aucun état écrit au manifeste : USAGÉ par défaut, NEUF si l'agent le confirme.")
+            point(i, ORANGE, "ETAT", "Aucun état écrit ni année : USAGÉ par défaut, NEUF si l'agent le confirme.")
 
         client = str(r.get("Destinataire_Nom") or "").strip()
         notify = str(r.get("Notify_Nom") or "").strip()
