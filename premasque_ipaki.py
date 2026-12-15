@@ -421,7 +421,12 @@ def build_rows(veh_rows, g_bl=None, escale_ipaki="", mode_transport=""):
             poids, volume = 0.0, 0.0
         elif poids is None:
             point(i, ROUGE, "POIDS TETRAX (KG)", "Poids absent du manifeste pour cette unité.")
-        if not kind and volume is None:
+        vol_mixte = r.get("_vol_mixte") if not kind else None
+        if vol_mixte:
+            volume = None
+            point(i, ROUGE, "VOLUME", f"B/L {bl} : volume total {vol_mixte:g} m³ partagé entre des types d'unités "
+                                      "différents : volume et BLItem à saisir pour cette unité.")
+        elif not kind and volume is None:
             point(i, JAUNE, "VOLUME", "Volume absent : classe BLItem à confirmer.")
 
         # Année puis état (décision du 23/11) : NEW écrit -> NEUF ; USED écrit -> USAGÉ ;
@@ -545,7 +550,7 @@ def build_rows(veh_rows, g_bl=None, escale_ipaki="", mode_transport=""):
             "TYPE D'ACTION": action,
             "POIDS IPAKI (TON)": round(poids / 1000, 3) if poids is not None else "",
             "VOLUME": round(volume, 3) if volume is not None else "",
-            "BLItem YardItemCode": yard_code(volume), "CLIENT ": client, "OBSERVATION": obs,
+            "BLItem YardItemCode": "" if vol_mixte else yard_code(volume), "CLIENT ": client, "OBSERVATION": obs,
         })
         if not rows[-1]["POL IPAKI"]:
             point(i, JAUNE, "POL IPAKI", "Port de chargement sans code UN/LOCODE connu.")
@@ -777,6 +782,7 @@ def rows_from_premasque_df(df, escale_ipaki="", mode_transport=""):
             "Annee_Fabrication": g("ANNEE DE FABRICATION"),
             "_texte": f"{g('MODELE')} {obs}",          # « DISMANTLED » -> EPM
             "_colis_bl": colis_par_bl.get(str(g("BL"))),  # colis du même B/L -> EPM/<nature>
+            "_vol_mixte": _num(r.get("_VOL_MIXTE")),        # volume du B/L non réparti (types mélangés)
             "_type": g("_VEHICLE_TYPE"), "_expediteur": g("_SHIPPER"),   # marque des remorques (15/12)
         })
         # remarques déjà traduites dans les colonnes (transit, n° BSC) : pas de point
