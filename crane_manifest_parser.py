@@ -22,14 +22,25 @@ import flux_rules
 # ---------------------------------------------------------------------------
 # Marqueurs YEAR (nombreuses variantes trouvées sur données réelles)
 _YEAR_RE = re.compile(
-    r"(?:YEAR\s+OF\s+MANUFACTURE|MANUFACTURE\s+YEAR|MADE\s+OF\s+YEAR"
-    r"|MADE\s+YEAR|DATE\s+OF\s+MANUFACTURE|YEAR|ANNEE?)[^0-9]*"
-    r"(\d{4})",
+    r"(?:YEAR\s+OF\s+MANUFACTURE|MANUFACTURE\s+YEAR|MADE\s+OF\s+YE(?:AR|RA)"
+    r"|MADE\s+YEAR|DATE\s+OF\s+MANUFACTURE|MFG\.?\s*DATE|\bYEAR|\bANN[EÉ]E?\b)[^0-9]*"
+    # 15/12 (BAO KUN YUAN) : année plausible seulement (« YEAR.: » d'en-tête de tableau
+    # suivi de « LECK14325… » donnait 1432 ; « ANNEALED » donnait 5913) ;
+    # « MFG.DATE 20260802 » (AAAAMMJJ) -> 2026.
+    r"((?:19|20)\d{2})(?:(?!\d)|(?=[01]\d[0-3]\d(?!\d)))",
     re.I,
 )
 
 # MODEL (colonnes : et ： full-width) — capture la valeur sans ponctuation initiale
-_MODEL_RE = re.compile(r"(?<!ENGINE\s)MODEL(?:\s+NO)?[^\w\n]*[:：]\s*([A-Z0-9][A-Z0-9_\-\.]{2,})", re.I)
+_MODEL_RE = re.compile(r"(?<!ENGINE\s)MODEL(?:\s+NO)?[^\w\n]*[:：]\s*"
+                       r"([A-Z]{2,5}\s(?=[A-Z0-9\-]*\d)(?=[A-Z0-9\-]*[A-Z])[A-Z0-9\-]{2,}"   # « CAT 966H »
+                       r"|[A-Z0-9][A-Z0-9_\-\.]{2,})", re.I)
+# « MODELS CL5250JSQ6CG  MFG.DATE 20260802 » : code suivi d'autre chose sur la ligne
+_MODELS_RE = re.compile(r"^\s*MODELS?\s+((?=[A-Z0-9\-]*[A-Z])(?=[A-Z0-9\-]*\d)[A-Z0-9\-]{4,})(?![A-Z0-9])", re.I)
+# En-tête de tableau « CHASSIS NO.: ENGINE NO.: MODEL.: YEAR.: » (une ligne par véhicule
+# ensuite : châssis, moteur, modèle, année) — 15/12, BAO KUN YUAN.
+_TABLE_LABEL_RE = re.compile(r"(VIN|CHASSIS|ENGINE|MODEL|YEAR)\s*(?:NO|NUMBER)?\s*[.:：]*", re.I)
+_TABLE_HDR_RE = re.compile(r"^\s*(?:(?:VIN|CHASSIS|ENGINE|MODEL|YEAR)\s*(?:NO|NUMBER)?\s*[.:：]*\s*){2,}$", re.I)
 # « MODEL XMQ6140AYW » sans deux-points (lettres + chiffres : exclut « MODEL 2025 »)
 _MODEL_BARE_RE = re.compile(r"^\s*MODEL\s+((?=[A-Z0-9\-]*[A-Z])(?=[A-Z0-9\-]*\d)[A-Z0-9\-]{4,})\s*$", re.I)
 # Numéro de série court (« SERIAL NO.:7260701 ») : trop court pour la règle VIN
@@ -103,6 +114,7 @@ def _extract_brand(desc_text: str, model: str) -> str:
         "LCK": "ZHONGTONG",
         "DFH": "DONGFENG",
         "FTC": "LOVOL",
+        "CAT": "CATERPILLAR",      # modèle « CAT336D » (15/12)
     }
     m = model.upper() if model else ""
     for prefix, brand in _model_brands.items():
@@ -116,7 +128,7 @@ def _extract_brand(desc_text: str, model: str) -> str:
 # Détection de la ligne d'en-tête dans le fichier source
 # ---------------------------------------------------------------------------
 _SOURCE_ALIASES = {
-    "bl":          ["b/l no", "b/l", "bl no", "bill of lading", "提单号码"],
+    "bl":          ["b/l no", "b/l", "bl no", "bill of lading", "提单号码", "bl number"],
     "marks":       ["marks", "唛", "mark"],
     "qty":         ["no. of package", "no of package", "number and kind", "quantity", "件数", "qty", "no."],
     "desc":        ["description", "货", "货名", "cargo"],
@@ -216,7 +228,33 @@ def _split_vin_engine_line(line: str) -> list[str]:
             # Exclure les modèles (contiennent souvent des lettres ET chiffres en alternance
             # mais les modèles sont généralement < 15 chars avec patterns spéciaux)
             vins.append(t)
+        elif (len(tokens) == 1 and re.match(r'^[A-Z0-9]{3,}-[A-Z0-9]{3,}$', t) and 10 <= len(t) <= 22
+              and re.search(r"\d", t) and re.search(r"[A-Z]", t)):
+            # n° de série d'engin avec tiret, seul après l'étiquette (« VIN:ZCC60B-0129 »)
+            vins.append(t)
     return vins
+
+
+def _code_token(t: str) -> bool:
+    """Code de modèle plausible (« CAT345GC », « FR215F », « ECK9405 ») : lettres ET au
+    moins 2 chiffres ; ni châssis (17), ni année, ni « 60TON », « 6X4 », « 4-AXLE »."""
+    t = t.strip(".,;:()").upper()
+    return (3 <= len(t) <= 15 and len(t) != 17 and re.fullmatch(r"[A-Z0-9\-]+", t) is not None
+            and len(re.findall(r"\d", t)) >= 2 and re.search(r"[A-Z]", t) is not None
+            and not re.fullmatch(r"\d+(?:TONS?|T|KGS?|CBM|M3|MT|HP|KW|FT)", t)
+            and not re.fullmatch(r"\d+X\d+", t) and "AXLE" not in t)
+
+
+def _label_unite(line: str) -> dict:
+    """Ligne « Used excavator CAT345GC  2024 » / « 2 UNITS FR215F EXCAVATOR » ->
+    {'type', 'model', 'year'} ; {} si la ligne ne porte pas de code de modèle."""
+    t = re.sub(r"^\s*\d+\s*UNITS?\s+(?:OF\s+)?", "", line, flags=re.I).strip()
+    toks = t.split()
+    year = toks[-1] if toks and re.fullmatch(r"(?:19|20)\d{2}", toks[-1]) else ""
+    codes = [x for x in (toks[:-1] if year else toks) if _code_token(x)]
+    if len(codes) != 1:
+        return {}
+    return {"type": t, "model": codes[0].strip(".,;:()").upper(), "year": year}
 
 
 def _parse_description(desc: str, total_qty: int) -> list[dict]:
@@ -239,12 +277,12 @@ def _parse_description(desc: str, total_qty: int) -> list[dict]:
     lines = desc.splitlines()
 
     # ── Extraction globale (valeurs communes à tout le BL) ─────────────────
-    transit_m = _TRANSIT_RE.search(desc)
+    transit_m = _TRANSIT_RE.search(re.sub(r"BURKINA\s*-\s*FASO", "BURKINA FASO", desc, flags=re.I))
     if transit_m:
         _raw_dest = transit_m.group(1).strip()
         # Conserver uniquement le nom du pays/ville : stop avant les mots parasites
         _dest_stop = re.split(
-            r"[,،،\n]|(?:\s+(?:VIA|AT|CARRIER|CARGO|TRANSIT|AT\s+THE|BY\s+CONSIGNEE))\b",
+            r"[,،،\n]|(?:\s+(?:VIA|AT|CARRIER|CARGO|TRANSIT|AT\s+THE|BY\s+CONSIGNEE|ON|ONW\s*ARDS?))\b",
             _raw_dest, maxsplit=1, flags=re.I
         )
         transit_dest = _dest_stop[0].strip().rstrip("，,. ").strip()
@@ -290,8 +328,51 @@ def _parse_description(desc: str, total_qty: int) -> list[dict]:
             in_vin_header = False
             continue
 
+        # ── TABLEAU « CHASSIS NO.: ENGINE NO.: MODEL.: YEAR.: » (15/12) ───────
+        # Une ligne par véhicule ; modèle et année propres à chaque châssis.
+        if _TABLE_HDR_RE.match(line_clean):
+            _cols = [m.group(1).upper().replace("CHASSIS", "VIN")
+                     for m in _TABLE_LABEL_RE.finditer(line_clean)]
+            if "VIN" in _cols and ("MODEL" in _cols or "YEAR" in _cols):
+                cur["table_cols"] = _cols
+                cur["table_label"] = cur.pop("pending_label", None) or cur.get("table_label") or {}
+                in_vin_header = False
+                cur["in_vin_block"] = False
+                continue
+        if cur.get("table_cols"):
+            _toks = line_clean.upper().split()
+            _vin = next((t for t in _toks if len(t) == 17 and re.fullmatch(r"[A-Z0-9]{17}", t)
+                         and re.search(r"\d", t) and re.search(r"[A-Z]", t)), None)
+            if _vin:
+                _cols = cur["table_cols"]
+                if len(_toks) == len(_cols):
+                    _val = dict(zip(_cols, _toks))
+                else:
+                    _yr = _toks[-1] if re.fullmatch(r"(?:19|20)\d{2}", _toks[-1]) else ""
+                    _autres = [t for t in _toks if t != _vin and t != _yr]
+                    _val = {"VIN": _vin, "YEAR": _yr}
+                    if "ENGINE" in _cols and "MODEL" in _cols and len(_autres) >= 2:
+                        _val.update(ENGINE=_autres[0], MODEL=_autres[1])
+                    elif "MODEL" in _cols and _autres:
+                        _val["MODEL"] = _autres[-1]
+                    elif "ENGINE" in _cols and _autres:
+                        _val["ENGINE"] = _autres[0]
+                cur["vins"].append(_vin)
+                if _val.get("ENGINE"):
+                    cur.setdefault("vin_engines", {})[_vin] = _val["ENGINE"]
+                if _val.get("MODEL"):
+                    cur.setdefault("vin_models", {})[_vin] = _val["MODEL"]
+                if re.fullmatch(r"(?:19|20)\d{2}", _val.get("YEAR", "")):
+                    cur.setdefault("vin_years", {})[_vin] = _val["YEAR"]
+                if cur["table_label"].get("type"):
+                    cur.setdefault("vin_types", {})[_vin] = cur["table_label"]["type"]
+                continue
+            cur["table_cols"] = None          # fin du tableau
+            cur["table_label"] = {}
+
         # ── MODEL ────────────────────────────────────────────────────────────
-        m_model = _MODEL_RE.search(line_clean) or _MODEL_BARE_RE.match(line_clean)
+        m_model = (_MODEL_RE.search(line_clean) or _MODEL_BARE_RE.match(line_clean)
+                   or _MODELS_RE.match(line_clean))
         if m_model:
             new_model = m_model.group(1).strip()
             if cur["model"] and new_model != cur["model"]:
@@ -299,6 +380,11 @@ def _parse_description(desc: str, total_qty: int) -> list[dict]:
                 groups.append(cur)
                 cur = _new_group(cur["vehicle_type"])
             cur["model"] = new_model
+            # « MODELS CL5250JSQ6CG  MFG.DATE 20260802 » : année sur la même ligne
+            _my = _YEAR_RE.search(line_clean[m_model.end():])
+            if _my and not cur["year"]:
+                cur["year"] = _my.group(1)
+            cur.pop("pending_label", None)
             in_vin_header = False
             continue
 
@@ -330,6 +416,15 @@ def _parse_description(desc: str, total_qty: int) -> list[dict]:
             extracted = _split_vin_engine_line(raw_vins)
             if extracted and not cur["model"]:
                 cur["vin_first"] = True
+            # « Used excavator CAT345GC  2024 » juste avant « Serial Number: … » (15/12) :
+            # modèle/année/type propres à ce châssis (plusieurs engins sur un B/L).
+            _lab = cur.pop("pending_label", None)
+            if _lab and _lab.get("model") and not cur["model"]:
+                for _v in extracted:
+                    cur.setdefault("vin_models", {})[_v] = _lab["model"]
+                    cur.setdefault("vin_types", {})[_v] = _lab["type"]
+                    if _lab["year"]:
+                        cur.setdefault("vin_years", {})[_v] = _lab["year"]
             cur["vins"].extend(extracted)
             # Les VIN suivants peuvent être listés ligne par ligne juste après
             # (« VIN NO:XXX » puis un châssis par ligne) : le bloc reste ouvert.
@@ -417,7 +512,16 @@ def _parse_description(desc: str, total_qty: int) -> list[dict]:
         # Ignorer les lignes BSC/COC/TRANSIT/quantité
         skip_patterns = ["BSC", "COC", "TRANSIT", "CARGO IN", "CARRIER",
                          "FREIGHT", "ON DECK", "AT THE COST", "BY CONSIGNEE",
-                         "ABIDJAN", "COTE D", "IVOIRE", "RISK AND"]
+                         "ABIDJAN", "COTE D", "IVOIRE", "RISK AND", "HS CODE", "HS:"]
+        if ":" not in line_clean and not any(p in line_up for p in skip_patterns):
+            _lab = _label_unite(line_clean)
+            if _lab:
+                cur["pending_label"] = _lab
+            elif re.match(r"^\s*\d+\s*UNITS?\b", line_clean, re.I) or _VEHICULE_RE.search(line_clean):
+                # nouveau libellé d'unité sans code (« 2 UNITS OIL TANK SEMI -TRAILER »)
+                _t = re.sub(r"^\s*\d+\s*UNITS?\s+(?:OF\s+)?", "", line_clean, flags=re.I).strip()
+                if len(_t) > 3 and re.search(r"[A-Z]{3}", _t.upper()):
+                    cur["pending_label"] = {"type": _t, "model": "", "year": ""}
         if not cur["vehicle_type"] and not any(p in line_up for p in skip_patterns):
             # Ligne descriptive = type de véhicule (exclure les chiffres seuls)
             candidate = re.sub(r"^\d+\s+UNITS?\s+(?:OF\s+)?", "", line_clean, flags=re.I).strip()
@@ -444,19 +548,26 @@ def _parse_description(desc: str, total_qty: int) -> list[dict]:
         model = g["model"]
         year = g["year"] or global_year
         vtype = g["vehicle_type"]
+        if not model and not g.get("vin_models"):
+            # « 2 UNITS FR215F EXCAVATOR » : seul code de modèle de la ligne de type (15/12)
+            model = _label_unite(vtype).get("model", "")
         brand = _extract_brand(vtype + " " + desc[:300], model)
         vins = g["vins"] or [""]  # au moins une ligne même sans VIN
         engines = g["engines"]
 
         for i, vin in enumerate(vins):
-            engine = engines[i] if i < len(engines) else ""
+            engine = g.get("vin_engines", {}).get(vin) or (engines[i] if i < len(engines) else "")
             result.append({
-                "vehicle_type": vtype,
+                "vehicle_type": g.get("vin_types", {}).get(vin) or vtype,
                 "model": g.get("vin_models", {}).get(vin) or model,
-                "year": year,
+                "year": g.get("vin_years", {}).get(vin) or year,
                 "vin": vin,
                 "engine": engine,
-                "brand": brand,
+                "brand": (brand or _extract_brand("", g.get("vin_models", {}).get(vin, ""))
+                          # préfixe de châssis inconnu de vehicle_models seulement (« FTC » LOVOL) :
+                          # sinon vm.find_brand décide, comme avant
+                          or ((lambda b: "" if b == "DIVERS" else b)(_extract_brand("", vin))
+                              if vin and not vm._wmi(vin) else "")),
                 "is_new": is_new,
                 "transit_dest": transit_dest,
                 "bsc": bsc,
@@ -553,6 +664,23 @@ def _colis_label(desc: str, n: int) -> str:
     if re.search(rf"WITH\s+{n}\s+BOX(?:ES)?\s+TOOLS", up):
         return "BOX TOOLS"
     return "Colis a identifier"
+
+
+def _nom_client(consignee: str) -> str:
+    """1re ligne utile du destinataire, sans étiquette : « Client » seul sur sa ligne,
+    « NAME: SEKOU DOUCOURE », « Company name : PROPOSE SARL » (15/12)."""
+    for l in str(consignee or "").splitlines():
+        l = re.sub(r"^\s*(?:COMPANY\s+NAME|NAME|CONSIGNEE|CLIENT)\s*[:：]\s*", "", l, flags=re.I).strip()
+        if l and l.upper() not in ("CLIENT", "CONSIGNEE", "NAME"):
+            return l
+    return ""
+
+
+# B/L de marchandises diverses (acier, engrais, résine…) dans un manifeste à grue mixte :
+# ni châssis, ni mot de véhicule/engin, ni étiquette d'unité -> hors pré-masque véhicules.
+_ENGIN_RE = re.compile(r"\bUNITS?\b|\b(?:VIN|CHASSIS|ENGINE|MODELS?|SERIAL|PIN|YEAR)\b|ATTACHMENT|"
+                       r"MOTOR|CYCLE|FORKLIFT|TIPPER|TANKER|DOZER|COMPACTOR|BACKHOE|EXCAVAT|MACHINE|"
+                       r"HARVESTER|AMBULANCE|SPRINKLER|FLATBED|AERIAL|DUMPER", re.I)
 
 
 def _excel_engine(file_bytes: bytes) -> str:
@@ -862,11 +990,18 @@ def parse_crane_manifest(file_bytes: bytes, filename: str) -> pd.DataFrame:
 
         m_pol = re.search(r"LOADING\s+PORT\s*:\s*(.+?)(?=\s+DISCHARGE\s+PORT|\s{2,}|$)", row_text, re.I)
         if m_pol:
-            header_global["pol"] = m_pol.group(1).strip()
+            # « TIANJIN, CHINA » -> TIANJIN (le pays n'est pas un port) — 15/12
+            header_global["pol"] = m_pol.group(1).split(",")[0].strip()
 
         m_pod = re.search(r"DISCHARGE\s+PORT[^:]*:\s*(.+?)(?:\s{2,}|$)", row_text, re.I)
         if m_pod:
-            header_global["pod"] = m_pod.group(1).strip()
+            header_global["pod"] = m_pod.group(1).split(",")[0].strip()
+
+        # « MANIFEST-MV BAO KUN YUAN » (titre seul, sans voyage) — 15/12
+        m_mv = re.match(r"^\s*MANIFEST\s*[-–:]?\s*M\.?/?V\.?\s+([A-Z][A-Z0-9 .'-]+?)\s*$", row_text, re.I)
+        if m_mv and "navire" not in header_global:
+            header_global["navire"] = m_mv.group(1).strip().upper()
+            header_global.setdefault("voyage", "")
 
     if "navire" not in header_global:
         # Nouveau format (sans ligne « SHIP'S NAME ») : navire/voyage tirés du nom
@@ -959,7 +1094,7 @@ def parse_crane_manifest(file_bytes: bytes, filename: str) -> pd.DataFrame:
 
         # Client = première ligne du consignee (avant le retour à la ligne)
         _tags = _party_tags(consignee_raw)
-        client = _tags.get("CO") or (consignee_raw.split("\n")[0].strip() if consignee_raw else "")
+        client = _tags.get("CO") or _nom_client(consignee_raw)
         if _tags:
             shipper_raw = _tags.get("SH", "")
 
@@ -1112,6 +1247,22 @@ def parse_crane_manifest(file_bytes: bytes, filename: str) -> pd.DataFrame:
                               "POIDS TETRAX (KG)": "", "POIDS IPAKI (TON)": "", "VOLUME TETRAX": "",
                               "VOLUME": "", "TYPE / TAILLE": "", "BLItem YardItemCode": "",
                               "OBSERVATION": "colis sans chassis - poids compris dans le B/L"})
+        elif not _en_colis and not _a_vin and not _VEHICULE_RE.search(desc) and not _ENGIN_RE.search(desc):
+            # Marchandise diverse (15/12, BAO KUN YUAN : 31 B/L acier/engrais/résine) :
+            # une ligne Colis par B/L, poids du B/L, hors pré-masque véhicules.
+            _lib0 = next((l for l in (re.sub(r"^\s*NAME\s+OF\s+GOODS\s*:\s*", "", x, flags=re.I).strip()
+                                      for x in _clean(desc).splitlines()) if l), "Marchandise")[:60]
+            del rows_out[_debut_bl + 1:]
+            _bl_rows = rows_out[_debut_bl:]
+            nbre = _bl_rows[0]["NBRE"] if _bl_rows else nbre
+            for r in _bl_rows:
+                r.update({"CATEGORIE": "Colis", "MARQUE": "", "ETAT": "", "MODELE": _lib0,
+                          "MARQUE & MODELE": _lib0, "ANNEE DE FABRICATION": "", "CHÂSSIS": "",
+                          "POIDS TETRAX (KG)": int(total_weight) if total_weight else "",
+                          "POIDS IPAKI (TON)": round(total_weight / 1000, 3) if total_weight else "",
+                          "VOLUME TETRAX": total_volume or "", "VOLUME": total_volume,
+                          "TYPE / TAILLE": "", "BLItem YardItemCode": "",
+                          "OBSERVATION": "marchandise diverse (hors vehicules)"})
         elif _en_colis and not _a_vin and not _VEHICULE_RE.search(desc):
             # B/L sans VIN ni véhicule décrit (wagons, pièces...) : tout est colis
             _lib0 = _colis_label(desc, total_qty)
