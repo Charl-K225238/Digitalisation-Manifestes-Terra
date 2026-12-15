@@ -103,6 +103,7 @@ _CODE_CONSTRUCTEUR = {
     "ZK": "YUTONG", "XZJ": "XCMG", "XMQ": "KING LONG", "XML": "GOLDEN DRAGON", "SYM": "SANY",
     "ZLJ": "ZOOMLION", "QL": "QINGLING", "ZZ": "SINOTRUK", "SX": "SHACMAN", "CA": "FAW",
     "BJ": "FOTON", "HFC": "JAC", "SEM": "SEM",
+    "CL": "CHENGLI",            # grues sur camion CL5250JSQ… (15/12, BAO KUN YUAN)
 }
 # 4e caractère du code GB = catégorie ; « 9 » = semi-remorque (ex. ZCZ9400TPBH, JJD9406GPG)
 _SEMI_RE = re.compile(r"^([A-Z]{2,4})9\d{3}([A-Z]*)\d*$")
@@ -583,11 +584,14 @@ def rows_from_premasque_df(df, escale_ipaki="", mode_transport=""):
         from manifest_parser import ville_destination
     except Exception:
         ville_destination = lambda _a: ""
-    veh, notes, colis, sans_chassis = [], [], [], []
+    veh, notes, colis, sans_chassis, divers = [], [], [], [], []
     for _, r in df.iterrows():
         g = lambda c: ("" if r.get(c) is None or str(r.get(c)) == "nan" else r.get(c))
         ch = str(g("CHÂSSIS")).strip()
         if str(g("CATEGORIE")).strip().upper() == "COLIS":
+            if str(g("OBSERVATION")).startswith("marchandise diverse"):
+                divers.append(str(g("BL")))
+                continue
             colis.append((str(g("BL")), str(g("MARQUE & MODELE") or g("MODELE"))))
             continue
         if not ch:
@@ -623,6 +627,10 @@ def rows_from_premasque_df(df, escale_ipaki="", mode_transport=""):
         points.append({"ligne": None, "niveau": ROUGE, "colonne": "CHÂSSIS",
                        "texte": f"B/L {bl} : {desc} sans châssis au manifeste, absent du pré-masque "
                                 "Ipaki : châssis à obtenir (pièce jointe du B/L ?) puis à ajouter."})
+    if divers:
+        points.append({"ligne": None, "niveau": JAUNE, "colonne": "BL",
+                       "texte": f"{len(divers)} B/L de marchandises diverses (sans véhicule ni engin) "
+                                f"hors pré-masque véhicules (B/L {', '.join(dict.fromkeys(divers))[:200]})."})
     if colis:
         points.append({"ligne": None, "niveau": JAUNE, "colonne": "BL",
                        "texte": f"{len(colis)} colis sans châssis hors pré-masque véhicules "
