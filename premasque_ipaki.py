@@ -698,7 +698,7 @@ def rows_from_premasque_df(df, escale_ipaki="", mode_transport=""):
         from manifest_parser import ville_destination
     except Exception:
         ville_destination = lambda _a: ""
-    veh, notes, colis = [], [], []
+    veh, notes, colis, divers = [], [], [], []
     # Colis de chaque B/L : lignes « Colis » du parser + colonne cachée _COLIS_BL (descriptions
     # séparées par « | ») quand le parser ne crée pas de lignes Colis (ex. groupes BREAKBULK EUKOR).
     colis_par_bl = {}
@@ -712,6 +712,9 @@ def rows_from_premasque_df(df, escale_ipaki="", mode_transport=""):
         g = lambda c: ("" if r.get(c) is None or str(r.get(c)) == "nan" else r.get(c))
         ch = str(g("CHÂSSIS")).strip()
         if str(g("CATEGORIE")).strip().upper() == "COLIS":
+            if str(g("OBSERVATION")).startswith("marchandise diverse"):
+                divers.append(str(g("BL")))
+                continue
             colis.append((str(g("BL")), str(g("MARQUE & MODELE") or g("MODELE"))))
             continue
         # véhicule sans châssis au manifeste : gardé, CHÂSSIS vide (point rouge par ligne) ;
@@ -742,6 +745,10 @@ def rows_from_premasque_df(df, escale_ipaki="", mode_transport=""):
     for i, obs in notes:
         points.append({"ligne": i, "niveau": JAUNE, "colonne": "OBSERVATION",
                        "texte": f"Remarque de l'app (non recopiée dans Ipaki) : {obs[:150]}"})
+    if divers:
+        points.append({"ligne": None, "niveau": JAUNE, "colonne": "BL",
+                       "texte": f"{len(divers)} B/L de marchandises diverses (sans véhicule ni engin) "
+                                f"hors pré-masque véhicules (B/L {', '.join(dict.fromkeys(divers))[:200]})."})
     if colis:
         points.append({"ligne": None, "niveau": JAUNE, "colonne": "BL",
                        "texte": f"{len(colis)} colis sans châssis hors pré-masque véhicules "
