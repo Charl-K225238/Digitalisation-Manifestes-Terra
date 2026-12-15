@@ -667,6 +667,21 @@ def _colis_label(desc: str, n: int) -> str:
     return "Colis a identifier"
 
 
+def _classe_unite(type_vehicule: str, modele: str) -> str:
+    """Famille d'unité pour repérer un B/L mélangé : REMORQUE, ENGIN, BUS, PORTEUR (camion,
+    tracteur) ou AUTRE. Deux familles différentes sur un B/L -> volume non réparti."""
+    t = f"{type_vehicule} {modele}".upper()
+    if re.search(r"TRAILER|SEMI|REMORQUE", t) or re.match(r"^[A-Z]{2,4}9\d{3}", str(modele or "").upper()):
+        return "REMORQUE"
+    if re.search(r"EXCAVAT|LOADER|CRANE|DOZER|GRADER|ROLLER|FORKLIFT|COMPACTOR|BACKHOE|DRILL", t):
+        return "ENGIN"
+    if re.search(r"\bBUS\b|COACH", t):
+        return "BUS"
+    if re.search(r"TRUCK|TRACTOR|TIPPER|MIXER|TANKER", t):
+        return "PORTEUR"
+    return "AUTRE"
+
+
 def _nom_client(consignee: str) -> str:
     """1re ligne utile du destinataire, sans étiquette : « Client » seul sur sa ligne,
     « NAME: SEKOU DOUCOURE », « Company name : PROPOSE SARL » (15/12)."""
@@ -1306,6 +1321,15 @@ def parse_crane_manifest(file_bytes: bytes, filename: str) -> pd.DataFrame:
                 for r in _vehs[_pos:_pos + _nv]:
                     r.update({"_PKG_GROUPE": f"{bl}#{_debut_bl}#{_k}", "_PKG_NB": _np})
             _pos += _nv
+
+        # Volume du B/L partagé entre des types d'unités différents (tracteurs + remorques…) :
+        # la part égale n'a pas de sens -> volume et classe laissés vides, à saisir par l'agent
+        # (règle validée par Charles le 15/12, BAO KUN YUAN B/L 289-291 et 406/407).
+        _vehs_bl = [r for r in rows_out[_debut_bl:] if r.get("CATEGORIE") != "Colis"]
+        if total_volume and len({_classe_unite(r["_VEHICLE_TYPE"], r["MODELE"]) for r in _vehs_bl}) > 1:
+            for r in _vehs_bl:
+                r.update({"VOLUME": None, "VOLUME TETRAX": "", "TYPE / TAILLE": "", "BLItem YardItemCode": "",
+                          "_VOL_MIXTE": total_volume})
 
         # Reste d'arrondi sur la dernière ligne : la somme = poids du B/L
         _lignes = [r for r in rows_out[_debut_bl:] if r.get("CATEGORIE") != "Colis"]
