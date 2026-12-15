@@ -153,3 +153,16 @@ def test_formats_existants_inchanges():
     # B/L véhicule sans châssis : reste un véhicule (point rouge), pas une marchandise
     d = c._parse_description("10 UNITS MOTORCYCLE SEE THE ATTACHMENT", 10)
     assert len(d) == 1 and d[0]["vin"] == ""
+
+
+def test_marque_remorque_par_expediteur():
+    f = pi.fabricant_remorque
+    assert f("ECK9405", "DUMP TRAILER", "NAME: JINAN EAST CHINA CIMC SPECIAL VEHICLE CO., LTD") == "CIMC"
+    assert f("MXH9400GSY", "", "SHANDONG LUYI DEDICATED VEHICLE MANUFACTURING CO., LTD.\nADD") == "LUYI"
+    assert f("SDX60LB4E", "LOW BED TRAILER", "SODEXIM\n987 ROUTE DE LINSELLES") == "SODEXIM"
+    # négociant ou engin qui n'est pas une remorque : rien
+    assert f("ZZ9400TPB", "SEMI TRAILER", "LIANGSHAN YINGRUI TRADING CO.,LTD") == ""
+    assert f("CAT345GC", "Used excavator", "ACME MACHINERY CO") == ""
+    rows, points = pi.rows_from_premasque_df(_df())
+    r = next(x for x in rows if x["CHÂSSIS"] == "LECK14325TACZ0366")
+    assert r["MARQUE "] == ""      # expéditeur anonymisé « SHIPPER LTD » : pas de nom de constructeur

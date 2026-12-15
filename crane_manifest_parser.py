@@ -422,7 +422,8 @@ def _parse_description(desc: str, total_qty: int) -> list[dict]:
             if _lab and _lab.get("model") and not cur["model"]:
                 for _v in extracted:
                     cur.setdefault("vin_models", {})[_v] = _lab["model"]
-                    cur.setdefault("vin_types", {})[_v] = _lab["type"]
+                    if _lab["type"].upper() != _lab["model"]:      # ligne = code seul : type gardé
+                        cur.setdefault("vin_types", {})[_v] = _lab["type"]
                     if _lab["year"]:
                         cur.setdefault("vin_years", {})[_v] = _lab["year"]
             cur["vins"].extend(extracted)

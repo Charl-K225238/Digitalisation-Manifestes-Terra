@@ -243,6 +243,38 @@ def marque_par_code(chassis: str, modele: str):
     return "", modele, ""
 
 
+# Remorque dont la marque n'est pas écrite : l'expéditeur est souvent le constructeur
+# (« JINAN EAST CHINA CIMC SPECIAL VEHICLE », « SHANDONG LUYI DEDICATED VEHICLE… », « SODEXIM »).
+# Jamais un négociant (TRADING, IMPORT/EXPORT…) — 15/12, BAO KUN YUAN, validé par Charles.
+_NEGOCIANT_RE = re.compile(r"TRAD|IMPORT|EXPORT|INTERNATIONAL|HOLDING|LOGISTIC|SUPPL|COMMERC|SHIPPING|"
+                           r"FORWARD|INVEST|AGENC|\bHK\b|HONG\s*KONG", re.I)
+_MOTS_NON_MARQUE = {
+    "NAME", "SHIPPER", "CO", "CO.", "LTD", "LTD.", "LIMITED", "COMPANY", "CORP", "GROUP", "THE", "OF", "AND", "&",
+    "SPECIAL", "SPECIALIZED", "DEDICATED", "VEHICLE", "VEHICLES", "MANUFACTURING", "MANUFACTURE", "MACHINERY",
+    "INDUSTRY", "INDUSTRIAL", "INDUSTRIES", "AUTOMOBILE", "TRAILER", "TRAILERS", "EQUIPMENT", "TECHNOLOGY",
+    "HEAVY", "NEW", "EAST", "WEST", "NORTH", "SOUTH", "CHINA", "CHINESE", "PROVINCE", "CITY", "COUNTY",
+    "SHANDONG", "JINAN", "LIANGSHAN", "JINING", "QINGDAO", "HEBEI", "HENAN", "JIANGSU", "ZHEJIANG", "HUBEI",
+    "HUNAN", "ANHUI", "FUJIAN", "GUANGDONG", "SHANXI", "SHAANXI", "LIAONING", "TIANJIN", "BEIJING",
+    "SHANGHAI", "LIANGSHAN", "ZHENGZHOU", "WUHAN", "XIAMEN", "LIAOCHENG", "HEZE", "LINYI",
+}
+
+
+def fabricant_remorque(modele, type_vehicule, expediteur) -> str:
+    """Marque d'une remorque (code semi-remorque ou « TRAILER » dans le type) tirée du nom
+    de l'expéditeur constructeur ; "" si ce n'est pas une remorque ou un négociant."""
+    code = re.sub(r"\s+", "", str(modele or "").upper())
+    if not (_SEMI_RE.match(code) or re.search(r"TRAILER", f"{modele} {type_vehicule}", re.I)):
+        return ""
+    nom = str(expediteur or "").split("\n")[0].upper()
+    nom = re.sub(r"^\s*(?:NAME|SHIPPER|COMPANY)\s*:\s*", "", nom)
+    if not nom.strip() or _NEGOCIANT_RE.search(nom):
+        return ""
+    if re.search(r"\bCIMC\b", nom):
+        return "CIMC"
+    mots = [m for m in re.findall(r"[A-Z][A-Z0-9-]+", nom) if m not in _MOTS_NON_MARQUE and len(m) >= 3]
+    return mots[0] if mots else ""
+
+
 def locode(port: str) -> str:
     p = str(port or "").upper()
     for nom, code in LOCODE.items():
@@ -470,7 +502,12 @@ def build_rows(veh_rows, g_bl=None, escale_ipaki="", mode_transport=""):
                 point(i, JAUNE, "MODELE", "Modèle non écrit au manifeste (ou seulement du texte inutile).")
         if not marque:
             marque, modele, motif = marque_par_code(ch, modele)
-            if not marque:
+            fab = fabricant_remorque(modele, r.get("_type"), r.get("_expediteur")) if not marque else ""
+            if fab:
+                marque = fab
+                point(i, JAUNE, "MARQUE ", f"Marque déduite de l'expéditeur (constructeur de la remorque) : "
+                                           f"{fab}, à confirmer.")
+            elif not marque:
                 point(i, JAUNE, "MARQUE ", motif or "Marque non reconnue.")
         if not modele and str(marque).upper() in MARQUES_REMORQUE:
             modele = "TRAILER"
@@ -735,6 +772,7 @@ def rows_from_premasque_df(df, escale_ipaki="", mode_transport=""):
             "Annee_Fabrication": g("ANNEE DE FABRICATION"),
             "_texte": f"{g('MODELE')} {obs}",          # « DISMANTLED » -> EPM
             "_colis_bl": colis_par_bl.get(str(g("BL"))),  # colis du même B/L -> EPM/<nature>
+            "_type": g("_VEHICLE_TYPE"), "_expediteur": g("_SHIPPER"),   # marque des remorques (15/12)
         })
         # remarques déjà traduites dans les colonnes (transit, n° BSC) : pas de point
         reste = re.sub(r"TRANSIT\s+VERS\s+[A-Z' -]+|BSC\s*#?\s*[A-Z0-9-]+|AUCUN\s+CHASSIS\s+EXTRAIT[^;|]*|CHASSIS\s+ABSENT\s+DU\s+MANIFESTE[^;|]*|[;,|]",
