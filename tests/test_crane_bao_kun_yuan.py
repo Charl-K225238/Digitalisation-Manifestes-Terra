@@ -184,7 +184,7 @@ def test_volume_vide_si_types_melanges():
     df = _df()
     ch = _par_chassis(df)
     # TJ289-291 : 2 tracteurs + 2 semi-remorques -> volume non réparti
-    assert pd.isna(ch["LZZPCLWB6MJ196980"]["VOLUME"]) and ch["LA99FRG30T0MXH281"]["BLItem YardItemCode"] == ""
+    assert ch["LZZPCLWB6MJ196980"]["VOLUME"] == "" and ch["LA99FRG30T0MXH281"]["BLItem YardItemCode"] == ""
     # TJ220 : engins seulement -> volume réparti comme avant
     assert ch["CAT00345CKEF00400"]["VOLUME"] == round(384.263 / 3, 3)
     rows, points = pi.rows_from_premasque_df(df)

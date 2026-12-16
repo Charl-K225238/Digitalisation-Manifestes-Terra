@@ -96,8 +96,19 @@ def libelle_epm(descriptions) -> str:
     return "ACCESSORIES"
 
 
+def _est_vide(v) -> bool:
+    """Cellule vide : None, NaN, ou <NA> / NaT renvoyés par la grille de l'app (data_editor)
+    quand l'agent efface une cellule ou qu'une colonne mêle nombres et vides (16/12, BAO MING)."""
+    if v is None:
+        return True
+    try:
+        return bool(v != v) or type(v).__name__ in ("NAType", "NaTType")
+    except (TypeError, ValueError):
+        return True     # « boolean value of NA is ambiguous »
+
+
 def _txt_cellule(v) -> str:
-    return "" if v is None or (isinstance(v, float) and v != v) or str(v) in ("nan", "None") else str(v)
+    return "" if _est_vide(v) or str(v) in ("nan", "None", "<NA>") else str(v)
 CHASSIS_SALE_RE = re.compile(r"[^A-Z0-9]")
 
 # Niveaux des points à vérifier (couleur du masque annoté).
@@ -256,6 +267,11 @@ _MOTS_NON_MARQUE = {
     "SHANDONG", "JINAN", "LIANGSHAN", "JINING", "QINGDAO", "HEBEI", "HENAN", "JIANGSU", "ZHEJIANG", "HUBEI",
     "HUNAN", "ANHUI", "FUJIAN", "GUANGDONG", "SHANXI", "SHAANXI", "LIAONING", "TIANJIN", "BEIJING",
     "SHANGHAI", "LIANGSHAN", "ZHENGZHOU", "WUHAN", "XIAMEN", "LIAOCHENG", "HEZE", "LINYI",
+    # 16/12, BAO MING : mots génériques et villes pris à tort pour une marque
+    "MECHANICAL", "ENGINEERING", "NATIONAL", "SALES", "SERVICE", "SERVICES", "TRUCK", "TRUCKS", "MOTOR",
+    "MOTORS", "DEVELOPMENT", "ENTERPRISE", "SUQIAN", "XUZHOU", "WEIFANG", "ZIBO", "YANGZHOU", "HEFEI",
+    "GUANGZHOU", "SHENZHEN", "FOSHAN", "CHANGZHOU", "LIANYUNGANG", "XIANGYANG", "YIWU", "RIZHAO", "TAIAN",
+    "DEZHOU", "BINZHOU", "DONGYING", "YANTAI", "WEIHAI", "ZAOZHUANG", "SUZHOU", "NANJING", "HANGZHOU",
 }
 
 
@@ -271,6 +287,8 @@ def fabricant_remorque(modele, type_vehicule, expediteur) -> str:
         return ""
     if re.search(r"\bCIMC\b", nom):
         return "CIMC"
+    if re.search(r"\bHOWO\b|\bSINOTRUK\b|NATIONAL\s+HEAVY\s+DUTY", nom):
+        return "SINOTRUK"                 # CHINA NATIONAL HEAVY DUTY (HOWO) TRUCK GROUP (16/12)
     mots = [m for m in re.findall(r"[A-Z][A-Z0-9-]+", nom) if m not in _MOTS_NON_MARQUE and len(m) >= 3]
     return mots[0] if mots else ""
 
@@ -510,6 +528,11 @@ def build_rows(veh_rows, g_bl=None, escale_ipaki="", mode_transport=""):
             marque, modele = nettoyer_marque_modele(marque, modele, ch)
             if not modele:
                 point(i, JAUNE, "MODELE", "Modèle non écrit au manifeste (ou seulement du texte inutile).")
+        if not marque and r.get("_marque_ecrite") and not kind:
+            # « BRAND: BOLI » écrit au manifeste (marque retirée pour une semi-remorque) : prime sur
+            # l'expéditeur et le code (16/12, BAO MING)
+            marque = str(r["_marque_ecrite"]).strip().upper()
+            marque = _MARQUE_CANON.get(marque, marque)
         if not marque:
             marque, modele, motif = marque_par_code(ch, modele)
             fab = fabricant_remorque(modele, r.get("_type"), r.get("_expediteur")) if not marque else ""
@@ -756,7 +779,7 @@ def rows_from_premasque_df(df, escale_ipaki="", mode_transport=""):
         elif _txt_cellule(r.get("_COLIS_BL")):
             colis_par_bl.setdefault(bl_c, []).extend(_txt_cellule(r.get("_COLIS_BL")).split(" | "))
     for _, r in df.iterrows():
-        g = lambda c: ("" if r.get(c) is None or str(r.get(c)) == "nan" else r.get(c))
+        g = lambda c: ("" if _est_vide(r.get(c)) or str(r.get(c)) in ("nan", "<NA>") else r.get(c))
         ch = str(g("CHÂSSIS")).strip()
         if str(g("CATEGORIE")).strip().upper() == "COLIS":
             if str(g("OBSERVATION")).startswith("marchandise diverse"):
@@ -784,6 +807,7 @@ def rows_from_premasque_df(df, escale_ipaki="", mode_transport=""):
             "_colis_bl": colis_par_bl.get(str(g("BL"))),  # colis du même B/L -> EPM/<nature>
             "_vol_mixte": _num(r.get("_VOL_MIXTE")),        # volume du B/L non réparti (types mélangés)
             "_type": g("_VEHICLE_TYPE"), "_expediteur": g("_SHIPPER"),   # marque des remorques (15/12)
+            "_marque_ecrite": _txt_cellule(r.get("_MARQUE_ECRITE")),       # « BRAND: » écrit (16/12)
         })
         # remarques déjà traduites dans les colonnes (transit, n° BSC) : pas de point
         reste = re.sub(r"TRANSIT\s+VERS\s+[A-Z' -]+|BSC\s*#?\s*[A-Z0-9-]+|AUCUN\s+CHASSIS\s+EXTRAIT[^;|]*|CHASSIS\s+ABSENT\s+DU\s+MANIFESTE[^;|]*|[;,|]",

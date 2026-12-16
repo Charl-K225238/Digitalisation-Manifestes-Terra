@@ -16,6 +16,7 @@ import pandas as pd
 import vehicle_models as vm
 
 import flux_rules
+from premasque_ipaki import _est_vide as _pi_est_vide
 
 # ---------------------------------------------------------------------------
 # Regex utilitaires
@@ -32,7 +33,7 @@ _YEAR_RE = re.compile(
 )
 
 # MODEL (colonnes : et ： full-width) — capture la valeur sans ponctuation initiale
-_MODEL_RE = re.compile(r"(?<!ENGINE\s)MODEL(?:\s+NO)?[^\w\n]*[:：]\s*"
+_MODEL_RE = re.compile(r"(?<!ENGINE\s)MOD(?:EL|LE)(?:\s+NO)?[^\w\n]*[:：]\s*"
                        r"([A-Z]{2,5}\s(?=[A-Z0-9\-]*\d)(?=[A-Z0-9\-]*[A-Z])[A-Z0-9\-]{2,}"   # « CAT 966H »
                        r"|[A-Z0-9][A-Z0-9_\-\.]{2,})", re.I)
 # « MODELS CL5250JSQ6CG  MFG.DATE 20260802 » : code suivi d'autre chose sur la ligne
@@ -76,8 +77,18 @@ _NEW_RE = re.compile(r"\b(?:NEW" + vm.NEW_NON_ETAT + r"|NEUF|NEUVE|NEUFS)\b", re
 _USED_RE = re.compile(r"\b(USED|USAGE[DS]?|OCCASION|OLD|ANCIEN)\b", re.I)
 
 # BSC / COC référence
-_BSC_RE = re.compile(r"BSC\s*[#N°.]*\s*([A-Z0-9\-]+)", re.I)
-_COC_RE = re.compile(r"COC\s+NO[.：:]\s*([^\s\n]+)", re.I)
+# « BSC #CIIMP-1 », « BSC N°CIIMP-1 », « BSC no. CIIMP-1 », « BSC NO.: CIIMP-1 » (16/12, BAO MING :
+# « NO.: » donnait « BSC#O ») ; COC idem (« COC NO.:  IVC-030997 » donnait « COC#: »).
+_BSC_RE = re.compile(r"BSC\s*(?:NUMBER|NO\b|N°)?[\s#.:：]*([A-Z0-9][A-Z0-9\-]+)", re.I)
+_COC_RE = re.compile(r"COC\s*(?:NUMBER|NO\b|N°)[\s#.:：]*([A-Z0-9][^\s]*)", re.I)
+# Tableau à barres « MODEL: / VIN:/ENGINENO.:/YEAR OF MANUFACTURE: » ou
+# « ITEM NO./MODEL/ENGINE NO./VIN NO. » puis une ligne « a/b/c/d » par véhicule (16/12, BAO MING).
+_SLASH_LABEL_RE = re.compile(r"^\s*(ITEM|MODEL|VIN|CHASSIS|ENGINE|YEAR)\s*(?:NO|NUMBER|OF\s+MANUFACTURE)?\s*[.:：]*\s*$",
+                             re.I)
+# Étiquettes mal orthographiées vues sur manifestes réels
+_FAUTES_ETIQUETTES = ((re.compile(r"\bE(?:IGINE|ENGINE)\b", re.I), "ENGINE"),
+                      (re.compile(r"\bMODLE\b", re.I), "MODEL"),
+                      (re.compile(r"\bVIN[ \t]*\n[ \t]*NO\b", re.I), "VIN NO"))     # « VIN \nNO.:LCF… »
 
 # Mots-clés qui délimitent un nouveau groupe de véhicule dans la description
 _GROUP_BOUNDARY_RE = re.compile(
@@ -92,7 +103,7 @@ _BRANDS = [
     "SINOTRUK", "SHACMAN", "FOTON", "HOWO", "VOLVO", "LOVOL",
     "CATERPILLAR", "XCMG", "SANY", "LIUGONG", "XGMA", "SUNLION",
     "SUNFLOWER", "ZHONGTONG", "YUTONG", "DONGFENG", "JAC", "ISUZU",
-    "MERCEDES", "MAN", "SCANIA", "DAF", "RENAULT", "HOMAN",
+    "MERCEDES", "MAN", "SCANIA", "DAF", "RENAULT", "HOMAN", "FAW",
 ]
 
 # Marques extraites du premier modèle connu de la description
@@ -274,6 +285,18 @@ def _parse_description(desc: str, total_qty: int) -> list[dict]:
     }
     """
     desc = _clean(desc)
+    for _faute, _juste in _FAUTES_ETIQUETTES:
+        desc = _faute.sub(_juste, desc)
+    # VIN coupé en fin de ligne dans une liste « VIN1/VIN2/LCF5DL » + « N51T0Z00759 » (16/12) :
+    # recollé seulement si la ligne porte déjà un VIN complet et que le tout fait 17 caractères.
+    def _recolle(m):
+        a, b = m.group(2), m.group(3)
+        v = a + b
+        if (len(v) == 17 and re.fullmatch(r"[A-HJ-NPR-Z0-9]{17}", v.upper()) and re.search(r"\d", v)
+                and re.search(r"[A-Z]", v.upper()) and re.search(r"(?<![A-Z0-9])[A-Z0-9]{17}/", m.group(1).upper())):
+            return m.group(1) + v
+        return m.group(0)
+    desc = re.sub(r"(?m)^(.*/)([A-Z0-9]{2,15})\n([A-Z0-9]{2,15})(?=[ \t]*$)", _recolle, desc)
     lines = desc.splitlines()
 
     # ── Extraction globale (valeurs communes à tout le BL) ─────────────────
@@ -328,6 +351,37 @@ def _parse_description(desc: str, total_qty: int) -> list[dict]:
             in_vin_header = False
             continue
 
+        # ── TABLEAU À BARRES « MODEL / VIN / ENGINE NO. / YEAR » (16/12) ──────
+        _parts = [p.strip() for p in line_clean.split("/")]
+        if len(_parts) >= 3 and all(_SLASH_LABEL_RE.match(p) for p in _parts if p):
+            _sc = [_SLASH_LABEL_RE.match(p).group(1).upper().replace("CHASSIS", "VIN") for p in _parts if p]
+            if "VIN" in _sc and len(_sc) >= 3:
+                cur["slash_cols"] = _sc
+                _lab = cur.pop("pending_label", None) or {}
+                cur["slash_type"] = _lab.get("type") or cur.get("slash_type") or ""
+                in_vin_header = False
+                cur["in_vin_block"] = False
+                continue
+        if cur.get("slash_cols"):
+            _sc = cur["slash_cols"]
+            _f = [p.strip().upper() for p in line_clean.split("/")]
+            _val = dict(zip(_sc, _f)) if len(_f) == len(_sc) else {}
+            _vin = _val.get("VIN", "")
+            if _vin and re.fullmatch(r"[A-Z0-9\-]{8,22}", _vin) and re.search(r"\d", _vin) and re.search(r"[A-Z]", _vin):
+                cur["vins"].append(_vin)
+                if _val.get("ENGINE"):
+                    cur.setdefault("vin_engines", {})[_vin] = _val["ENGINE"]
+                if _val.get("MODEL"):
+                    cur.setdefault("vin_models", {})[_vin] = _val["MODEL"]
+                _yr = re.match(r"((?:19|20)\d{2})", _val.get("YEAR", ""))
+                if _yr:
+                    cur.setdefault("vin_years", {})[_vin] = _yr.group(1)
+                if cur.get("slash_type"):
+                    cur.setdefault("vin_types", {})[_vin] = cur["slash_type"]
+                continue
+            cur["slash_cols"] = None          # fin du tableau
+            cur["slash_type"] = ""
+
         # ── TABLEAU « CHASSIS NO.: ENGINE NO.: MODEL.: YEAR.: » (15/12) ───────
         # Une ligne par véhicule ; modèle et année propres à chaque châssis.
         if _TABLE_HDR_RE.match(line_clean):
@@ -370,6 +424,13 @@ def _parse_description(desc: str, total_qty: int) -> list[dict]:
             cur["table_cols"] = None          # fin du tableau
             cur["table_label"] = {}
 
+        # ── MOTEURS EN LIGNE « ENGINE NO.:A/B/C/D » (16/12, BAO MING) ────────
+        _m_eng = re.match(r"^\s*ENGINE\s*(?:NO|NUMBER)?[\s.:：]*([A-Z0-9][A-Z0-9\-]*(?:\s*/\s*[A-Z0-9][A-Z0-9\-]*)+)\s*$",
+                          line_clean, re.I)
+        if _m_eng:
+            cur["engines_ligne"] = [e.strip().upper() for e in _m_eng.group(1).split("/")]
+            continue
+
         # ── MODEL ────────────────────────────────────────────────────────────
         m_model = (_MODEL_RE.search(line_clean) or _MODEL_BARE_RE.match(line_clean)
                    or _MODELS_RE.match(line_clean))
@@ -380,6 +441,12 @@ def _parse_description(desc: str, total_qty: int) -> list[dict]:
                 groups.append(cur)
                 cur = _new_group(cur["vehicle_type"])
             cur["model"] = new_model
+            # « 1UNIT FAW CARGO TRUCK   MODEL:CA5040… » : texte avant MODEL = libellé du groupe (16/12)
+            _tete = line_clean[:m_model.start()].strip()
+            if len(_tete) > 3 and re.search(r"[A-Z]{3}", _tete.upper()):
+                cur["tete"] = _tete
+                if not cur["vehicle_type"]:
+                    cur["vehicle_type"] = re.sub(r"^\d+\s*UNITS?\s+(?:OF\s+)?", "", _tete, flags=re.I).strip()
             # « MODELS CL5250JSQ6CG  MFG.DATE 20260802 » : année sur la même ligne
             _my = _YEAR_RE.search(line_clean[m_model.end():])
             if _my and not cur["year"]:
@@ -500,8 +567,11 @@ def _parse_description(desc: str, total_qty: int) -> list[dict]:
                             cur["engines"].append(up[1])
                     continue
                 # Identifiant « composé » (ex. « XR710-001 H5MA50201 ») : la ligne entière
+                # (« 1 PKG TOOLS » n'en est pas un : au moins un jeton lettres + chiffres de 5 car., 16/12)
                 if (re.fullmatch(r"[A-Z0-9][A-Z0-9\- ]{7,28}", line_up.strip()) and re.search(r"\d", line_up)
                         and re.search(r"[A-Z]", line_up)
+                        and any(len(t) >= 5 and re.search(r"\d", t) and re.search(r"[A-Z]", t) for t in line_up.split())
+                        and not re.search(r"\b(?:PKGS?|PACKAGES?|TOOLS?|BOX(?:ES)?|SPARE|PARTS?|PCS)\b", line_up)
                         and not any(k in line_up for k in ("BSC", "PRODUCTION", "DATE", "ENGINE", "FREIGHT", "SHIPPED"))):
                     cur["vins"].append(re.sub(r"\s+", " ", line_up.strip()))
                     continue
@@ -552,9 +622,12 @@ def _parse_description(desc: str, total_qty: int) -> list[dict]:
         if not model and not g.get("vin_models"):
             # « 2 UNITS FR215F EXCAVATOR » : seul code de modèle de la ligne de type (15/12)
             model = _label_unite(vtype).get("model", "")
-        brand = _extract_brand(vtype + " " + desc[:300], model)
+        # marque écrite sur la ligne du groupe d'abord (« 1UNIT FAW CARGO TRUCK MODEL:… » à côté d'un HOWO)
+        brand = _extract_brand(g.get("tete", ""), "") or _extract_brand(vtype + " " + desc[:300], model)
         vins = g["vins"] or [""]  # au moins une ligne même sans VIN
         engines = g["engines"]
+        if not engines and g.get("engines_ligne") and len(g["engines_ligne"]) == len(g["vins"]):
+            engines = g["engines_ligne"]
 
         for i, vin in enumerate(vins):
             engine = g.get("vin_engines", {}).get(vin) or (engines[i] if i < len(engines) else "")
@@ -663,6 +736,9 @@ def _colis_label(desc: str, n: int) -> str:
     if m:
         return m.group(1).strip()
     if re.search(rf"WITH\s+{n}\s+BOX(?:ES)?\s+TOOLS", up):
+        return "BOX TOOLS"
+    # « 1 PKG TOOLS », « 1PACKAGE TOOLS » (16/12, BAO MING)
+    if re.search(rf"(?<!\d){n}\s*(?:PKGS?|PACKAGES?)\s+TOOLS?\b", up):
         return "BOX TOOLS"
     return "Colis a identifier"
 
@@ -945,7 +1021,7 @@ def _parse_cgo_list(df: pd.DataFrame, columns: list, header_global: dict) -> pd.
                                  "VOLUME TETRAX": "" if unites else (pv or ""), "MARQUE": "", "MODELE": lib,
                                  "MARQUE & MODELE": lib, "ETAT": "", "ANNEE DE FABRICATION": "", "CHÂSSIS": "",
                                  "POIDS IPAKI (TON)": round(pk / 1000, 3) if pk else "",
-                                 "VOLUME": None if unites else pv, "BLItem YardItemCode": "", "CATEGORIE": "Colis",
+                                 "VOLUME": "" if unites else (pv or ""), "BLItem YardItemCode": "", "CATEGORIE": "Colis",
                                  "OBSERVATION": " | ".join(obs0 + ["colis sans chassis - poids compris dans le B/L"
                                                                    if unites else "colis sans chassis"]),
                                  "_VEHICLE_TYPE": "", "_ENGINE_NO": ""})
@@ -1116,6 +1192,9 @@ def parse_crane_manifest(file_bytes: bytes, filename: str) -> pd.DataFrame:
 
         # Parse la DESCRIPTION
         vehicles = _parse_description(desc, total_qty)
+        # Marque écrite « BRAND: BOLI » (une seule sur le B/L) : prime sur toute déduction (16/12)
+        _brands_ecrites = {b.upper() for b in re.findall(r"\bBRAND\s*[:：]\s*([A-Z][A-Z0-9\-]{1,20})", _clean(desc), re.I)}
+        _marque_ecrite = next(iter(_brands_ecrites)) if len(_brands_ecrites) == 1 else ""
         # Châssis listés dans une feuille ATTACHMENT (« SEE THE ATTACHMENT ») : 1 véhicule par ligne
         _att = attachments.get(bl)
         if _att and "ATTACHMENT" in desc.upper():
@@ -1223,7 +1302,7 @@ def parse_crane_manifest(file_bytes: bytes, filename: str) -> pd.DataFrame:
                 "POL TETRAX":                   header_global.get("pol", ""),
                 "POD TETRAX":                   pod_city,
                 "FINAL DESTINATION TETRAX":     dest_finale,
-                "POIDS TETRAX (KG)":            int(unit_weight) if unit_weight else "",
+                "POIDS TETRAX (KG)":            int(round(unit_weight)) if unit_weight else "",
                 "TYPE / TAILLE":                size_type,
                 "VOLUME TETRAX":                unit_volume if unit_volume else "",
                 "BL":                           bl,
@@ -1248,6 +1327,7 @@ def parse_crane_manifest(file_bytes: bytes, filename: str) -> pd.DataFrame:
                 "_VEHICLE_TYPE":                v["vehicle_type"],
                 "_ENGINE_NO":                   v["engine"],
                 "_SHIPPER":                     _shipper_nom,
+                "_MARQUE_ECRITE":               _marque_ecrite,
             })
 
         _bl_rows = rows_out[_debut_bl:]
@@ -1274,9 +1354,9 @@ def parse_crane_manifest(file_bytes: bytes, filename: str) -> pd.DataFrame:
             for r in _bl_rows:
                 r.update({"CATEGORIE": "Colis", "MARQUE": "", "ETAT": "", "MODELE": _lib0,
                           "MARQUE & MODELE": _lib0, "ANNEE DE FABRICATION": "", "CHÂSSIS": "",
-                          "POIDS TETRAX (KG)": int(total_weight) if total_weight else "",
+                          "POIDS TETRAX (KG)": int(round(total_weight)) if total_weight else "",
                           "POIDS IPAKI (TON)": round(total_weight / 1000, 3) if total_weight else "",
-                          "VOLUME TETRAX": total_volume or "", "VOLUME": total_volume,
+                          "VOLUME TETRAX": total_volume or "", "VOLUME": total_volume or "",
                           "TYPE / TAILLE": "", "BLItem YardItemCode": "",
                           "OBSERVATION": "marchandise diverse (hors vehicules)"})
         elif _en_colis and not _a_vin and not _VEHICULE_RE.search(desc):
@@ -1328,7 +1408,7 @@ def parse_crane_manifest(file_bytes: bytes, filename: str) -> pd.DataFrame:
         _vehs_bl = [r for r in rows_out[_debut_bl:] if r.get("CATEGORIE") != "Colis"]
         if total_volume and len({_classe_unite(r["_VEHICLE_TYPE"], r["MODELE"]) for r in _vehs_bl}) > 1:
             for r in _vehs_bl:
-                r.update({"VOLUME": None, "VOLUME TETRAX": "", "TYPE / TAILLE": "", "BLItem YardItemCode": "",
+                r.update({"VOLUME": "", "VOLUME TETRAX": "", "TYPE / TAILLE": "", "BLItem YardItemCode": "",
                           "_VOL_MIXTE": total_volume})
 
         # Reste d'arrondi sur la dernière ligne : la somme = poids du B/L
@@ -1348,6 +1428,21 @@ def parse_crane_manifest(file_bytes: bytes, filename: str) -> pd.DataFrame:
 # ---------------------------------------------------------------------------
 # Export Excel pré-masque
 # ---------------------------------------------------------------------------
+
+_COLS_NUMERIQUES = {"NBRE", "POIDS TETRAX (KG)", "VOLUME TETRAX", "POIDS IPAKI (TON)", "VOLUME"}
+
+
+def _nombre_ou_texte(v: str):
+    """« 18400 » -> 18400, « 62.1 » -> 62.1, « » -> None ; autre texte gardé tel quel."""
+    t = v.strip()
+    if not t:
+        return None
+    try:
+        f = float(t)
+    except ValueError:
+        return v
+    return int(f) if f.is_integer() else f
+
 
 def generate_premasque_excel(df: pd.DataFrame, navire: str = "", voyage: str = "") -> bytes:
     """Génère un Excel au format pré-masque IPAKI depuis le DataFrame normalisé.
@@ -1387,9 +1482,14 @@ def generate_premasque_excel(df: pd.DataFrame, navire: str = "", voyage: str = "
     for row_idx, (_, row) in enumerate(df_export.iterrows(), 2):
         for col_idx, col_name in enumerate(export_cols, 1):
             val = row[col_name]
-            # Convertir numpy types
+            # Convertir numpy types ; cellule vidée dans la grille (<NA>, NaN) -> vide
             if hasattr(val, "item"):
                 val = val.item()
+            if _pi_est_vide(val):
+                val = None
+            elif col_name in _COLS_NUMERIQUES and isinstance(val, str):
+                # la grille de l'app rend « 18400 » en texte (colonne mêlant nombres et vides)
+                val = _nombre_ou_texte(val)
             cell = ws.cell(row=row_idx, column=col_idx, value=val)
             cell.alignment = data_align
             cell.border = border
