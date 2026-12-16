@@ -5,6 +5,7 @@ import io
 import os
 import sys
 
+import pandas as pd
 from openpyxl import Workbook
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -166,3 +167,28 @@ def test_marque_remorque_par_expediteur():
     rows, points = pi.rows_from_premasque_df(_df())
     r = next(x for x in rows if x["CHÂSSIS"] == "LECK14325TACZ0366")
     assert r["MARQUE "] == ""      # expéditeur anonymisé « SHIPPER LTD » : pas de nom de constructeur
+
+
+def test_etat_usage_si_annee_anterieure():
+    import datetime
+    an = datetime.date.today().year
+    base = {"Chassis": "LZZ1CLVB8LW616358", "BL_Numero": "B1", "Poids_Unitaire_Kg": 9000, "Volume_CBM": 60,
+            "Destinataire_Nom": "X", "Marque": "SINOTRUK", "Modele": "ZZ4257V324GE1"}
+    for annee, etat_attendu, points_etat in [(an - 3, pi.ETAT_USAGE, 0), (an, pi.ETAT_NEUF, 1), ("", pi.ETAT_USAGE, 1)]:
+        rows, points = pi.build_rows([{**base, "Annee_Fabrication": annee, "Chassis": "ABC123456789XYZ"}])
+        assert rows[0]["ETAT"] == etat_attendu, annee
+        assert sum(p["colonne"] == "ETAT" for p in points) == points_etat, annee
+
+
+def test_volume_vide_si_types_melanges():
+    df = _df()
+    ch = _par_chassis(df)
+    # TJ289-291 : 2 tracteurs + 2 semi-remorques -> volume non réparti
+    assert ch["LZZPCLWB6MJ196980"]["VOLUME"] == "" and ch["LA99FRG30T0MXH281"]["BLItem YardItemCode"] == ""
+    # TJ220 : engins seulement -> volume réparti comme avant
+    assert ch["CAT00345CKEF00400"]["VOLUME"] == round(384.263 / 3, 3)
+    rows, points = pi.rows_from_premasque_df(df)
+    r = next(x for x in rows if x["CHÂSSIS"] == "LA99FRG30T0MXH281")
+    assert r["VOLUME"] == "" and r["BLItem YardItemCode"] == ""
+    assert sum(p["colonne"] == "VOLUME" and p["niveau"] == pi.ROUGE for p in points) == 4
+    assert c._classe_unite("USED DUMP TRUCK", "ZZ3257N3647E1") == c._classe_unite("TRACTOR TRUCK", "ZZ4257V324GE1")

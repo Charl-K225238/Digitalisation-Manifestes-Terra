@@ -96,8 +96,19 @@ def libelle_epm(descriptions) -> str:
     return "ACCESSORIES"
 
 
+def _est_vide(v) -> bool:
+    """Cellule vide : None, NaN, ou <NA> / NaT renvoyés par la grille de l'app (data_editor)
+    quand l'agent efface une cellule ou qu'une colonne mêle nombres et vides (16/12, BAO MING)."""
+    if v is None:
+        return True
+    try:
+        return bool(v != v) or type(v).__name__ in ("NAType", "NaTType")
+    except (TypeError, ValueError):
+        return True     # « boolean value of NA is ambiguous »
+
+
 def _txt_cellule(v) -> str:
-    return "" if v is None or (isinstance(v, float) and v != v) or str(v) in ("nan", "None") else str(v)
+    return "" if _est_vide(v) or str(v) in ("nan", "None", "<NA>") else str(v)
 CHASSIS_SALE_RE = re.compile(r"[^A-Z0-9]")
 
 # Niveaux des points à vérifier (couleur du masque annoté).
@@ -256,6 +267,11 @@ _MOTS_NON_MARQUE = {
     "SHANDONG", "JINAN", "LIANGSHAN", "JINING", "QINGDAO", "HEBEI", "HENAN", "JIANGSU", "ZHEJIANG", "HUBEI",
     "HUNAN", "ANHUI", "FUJIAN", "GUANGDONG", "SHANXI", "SHAANXI", "LIAONING", "TIANJIN", "BEIJING",
     "SHANGHAI", "LIANGSHAN", "ZHENGZHOU", "WUHAN", "XIAMEN", "LIAOCHENG", "HEZE", "LINYI",
+    # 16/12, BAO MING : mots génériques et villes pris à tort pour une marque
+    "MECHANICAL", "ENGINEERING", "NATIONAL", "SALES", "SERVICE", "SERVICES", "TRUCK", "TRUCKS", "MOTOR",
+    "MOTORS", "DEVELOPMENT", "ENTERPRISE", "SUQIAN", "XUZHOU", "WEIFANG", "ZIBO", "YANGZHOU", "HEFEI",
+    "GUANGZHOU", "SHENZHEN", "FOSHAN", "CHANGZHOU", "LIANYUNGANG", "XIANGYANG", "YIWU", "RIZHAO", "TAIAN",
+    "DEZHOU", "BINZHOU", "DONGYING", "YANTAI", "WEIHAI", "ZAOZHUANG", "SUZHOU", "NANJING", "HANGZHOU",
 }
 
 
@@ -271,6 +287,8 @@ def fabricant_remorque(modele, type_vehicule, expediteur) -> str:
         return ""
     if re.search(r"\bCIMC\b", nom):
         return "CIMC"
+    if re.search(r"\bHOWO\b|\bSINOTRUK\b|NATIONAL\s+HEAVY\s+DUTY", nom):
+        return "SINOTRUK"                 # CHINA NATIONAL HEAVY DUTY (HOWO) TRUCK GROUP (16/12)
     mots = [m for m in re.findall(r"[A-Z][A-Z0-9-]+", nom) if m not in _MOTS_NON_MARQUE and len(m) >= 3]
     return mots[0] if mots else ""
 
@@ -421,11 +439,17 @@ def build_rows(veh_rows, g_bl=None, escale_ipaki="", mode_transport=""):
             poids, volume = 0.0, 0.0
         elif poids is None:
             point(i, ROUGE, "POIDS TETRAX (KG)", "Poids absent du manifeste pour cette unité.")
-        if not kind and volume is None:
+        vol_mixte = r.get("_vol_mixte") if not kind else None
+        if vol_mixte:
+            volume = None
+            point(i, ROUGE, "VOLUME", f"B/L {bl} : volume total {vol_mixte:g} m³ partagé entre des types d'unités "
+                                      "différents : volume et BLItem à saisir pour cette unité.")
+        elif not kind and volume is None:
             point(i, JAUNE, "VOLUME", "Volume absent : classe BLItem à confirmer.")
 
         # Année puis état (décision du 23/11) : NEW écrit -> NEUF ; USED écrit -> USAGÉ ;
-        # sinon année de fabrication >= année en cours -> NEUF, plus ancienne ou inconnue -> USAGÉ.
+        # sinon année de fabrication >= année en cours -> NEUF ; plus ancienne -> USAGÉ sans point ;
+        # inconnue -> USAGÉ avec point orange.
         an_courant = datetime.date.today().year
         annee_ecrite = int(_num(r.get("Annee_Fabrication"))) if _num(r.get("Annee_Fabrication")) else ""
         if annee_ecrite and annee_ecrite > an_courant:
@@ -442,9 +466,13 @@ def build_rows(veh_rows, g_bl=None, escale_ipaki="", mode_transport=""):
         elif annee_lue and annee_lue >= an_courant:
             etat, etat_lib = "Neuf", ETAT_NEUF
             point(i, JAUNE, "ETAT", f"Aucun état écrit : NEUF car année de fabrication {annee_lue}.")
+        elif annee_lue:
+            # année connue et antérieure à l'année en cours : ne peut pas être neuf -> USAGÉ,
+            # sans point (validé par Charles le 15/12)
+            etat_lib = ETAT_USAGE
         else:
             etat_lib = ETAT_USAGE
-            point(i, ORANGE, "ETAT", "Aucun état écrit au manifeste : USAGÉ par défaut, NEUF si l'agent le confirme.")
+            point(i, ORANGE, "ETAT", "Aucun état écrit ni année : USAGÉ par défaut, NEUF si l'agent le confirme.")
 
         client = str(r.get("Destinataire_Nom") or "").strip()
         notify = str(r.get("Notify_Nom") or "").strip()
@@ -500,6 +528,11 @@ def build_rows(veh_rows, g_bl=None, escale_ipaki="", mode_transport=""):
             marque, modele = nettoyer_marque_modele(marque, modele, ch)
             if not modele:
                 point(i, JAUNE, "MODELE", "Modèle non écrit au manifeste (ou seulement du texte inutile).")
+        if not marque and r.get("_marque_ecrite") and not kind:
+            # « BRAND: BOLI » écrit au manifeste (marque retirée pour une semi-remorque) : prime sur
+            # l'expéditeur et le code (16/12, BAO MING)
+            marque = str(r["_marque_ecrite"]).strip().upper()
+            marque = _MARQUE_CANON.get(marque, marque)
         if not marque:
             marque, modele, motif = marque_par_code(ch, modele)
             fab = fabricant_remorque(modele, r.get("_type"), r.get("_expediteur")) if not marque else ""
@@ -540,7 +573,7 @@ def build_rows(veh_rows, g_bl=None, escale_ipaki="", mode_transport=""):
             "TYPE D'ACTION": action,
             "POIDS IPAKI (TON)": round(poids / 1000, 3) if poids is not None else "",
             "VOLUME": round(volume, 3) if volume is not None else "",
-            "BLItem YardItemCode": yard_code(volume), "CLIENT ": client, "OBSERVATION": obs,
+            "BLItem YardItemCode": "" if vol_mixte else yard_code(volume), "CLIENT ": client, "OBSERVATION": obs,
         })
         if not rows[-1]["POL IPAKI"]:
             point(i, JAUNE, "POL IPAKI", "Port de chargement sans code UN/LOCODE connu.")
@@ -746,7 +779,7 @@ def rows_from_premasque_df(df, escale_ipaki="", mode_transport=""):
         elif _txt_cellule(r.get("_COLIS_BL")):
             colis_par_bl.setdefault(bl_c, []).extend(_txt_cellule(r.get("_COLIS_BL")).split(" | "))
     for _, r in df.iterrows():
-        g = lambda c: ("" if r.get(c) is None or str(r.get(c)) == "nan" else r.get(c))
+        g = lambda c: ("" if _est_vide(r.get(c)) or str(r.get(c)) in ("nan", "<NA>") else r.get(c))
         ch = str(g("CHÂSSIS")).strip()
         if str(g("CATEGORIE")).strip().upper() == "COLIS":
             if str(g("OBSERVATION")).startswith("marchandise diverse"):
@@ -772,7 +805,9 @@ def rows_from_premasque_df(df, escale_ipaki="", mode_transport=""):
             "Annee_Fabrication": g("ANNEE DE FABRICATION"),
             "_texte": f"{g('MODELE')} {obs}",          # « DISMANTLED » -> EPM
             "_colis_bl": colis_par_bl.get(str(g("BL"))),  # colis du même B/L -> EPM/<nature>
+            "_vol_mixte": _num(r.get("_VOL_MIXTE")),        # volume du B/L non réparti (types mélangés)
             "_type": g("_VEHICLE_TYPE"), "_expediteur": g("_SHIPPER"),   # marque des remorques (15/12)
+            "_marque_ecrite": _txt_cellule(r.get("_MARQUE_ECRITE")),       # « BRAND: » écrit (16/12)
         })
         # remarques déjà traduites dans les colonnes (transit, n° BSC) : pas de point
         reste = re.sub(r"TRANSIT\s+VERS\s+[A-Z' -]+|BSC\s*#?\s*[A-Z0-9-]+|AUCUN\s+CHASSIS\s+EXTRAIT[^;|]*|CHASSIS\s+ABSENT\s+DU\s+MANIFESTE[^;|]*|[;,|]",
