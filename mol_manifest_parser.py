@@ -44,6 +44,7 @@ def _as_stream(pdf_bytes_or_path):
 
 # ---------------------------------------------------------------------------
 FORMAT_MARKERS = ("MITSUI OSK LINES", "MOL (CAR CARRIER)")
+NATIVE_MARKERS = ("MITSUI O.S.K. LINES", "CARGO MANIFEST (ONE BL PER PAGE)")
 # Même gabarit "ALIS ABIDJAN PROD CARGO MANIFESTE" imprimé pour d'autres
 # armateurs (ex. NYK / NIPPON YUSEN, navire NEPTUNE LEADER v.154) : colonnes
 # pipe identiques, seul le transporteur change. Un gabarit est reconnu s'il
@@ -171,7 +172,16 @@ def _first_page_text(pdf_bytes_or_path) -> str:
     return text
 
 
+def _is_native_text(text: str) -> bool:
+    """Impression MOL native « Cargo Manifest (one BL per page) » (17/12 :
+    EMERALD ACE 0114A), lue par mol_native_reader."""
+    up = text.upper()
+    return all(m in up for m in NATIVE_MARKERS)
+
+
 def _is_alis_text(text: str) -> bool:
+    if _is_native_text(text):
+        return True
     if all(m in text for m in FORMAT_MARKERS):
         return True
     return ALIS_HEADER in text and any(c in text for c in CARRIER_MARKERS)
@@ -249,6 +259,13 @@ def parse_mol_manifest(pdf_bytes_or_path, source_label: str = "", progress_cb=No
     first_text = _first_page_text(pdf_bytes_or_path)   # ManifestReadError
     if not _is_alis_text(first_text):
         raise ManifestFormatError(_format_error_message(first_text))
+    if _is_native_text(first_text):
+        import mol_native_reader
+        records, navire, voyage, ctrl = mol_native_reader.read_native_records(
+            _as_stream(pdf_bytes_or_path), progress_cb)
+        df, warnings, meta = _mol_rows(records, navire, voyage)
+        warnings.extend(mol_native_reader.controle_totaux(df, records, ctrl))
+        return df, warnings, meta
     records, navire, voyage, _lines = read_alis_records(pdf_bytes_or_path, progress_cb)
     return _mol_rows(records, navire, voyage)
 
@@ -459,8 +476,33 @@ def _repartir_bl(lignes: list, poids, volume) -> None:
             l["POIDS TETRAX (KG)"] = p
         cibles[-1]["POIDS TETRAX (KG)"] = round(poids) - p * (n - 1)
     if volume:
+        v = round(volume / n, 3)
         for l in cibles:
-            l["VOLUME TETRAX"] = round(volume / n, 3)
+            l["VOLUME TETRAX"] = v
+        # reste d'arrondi sur la dernière ligne : somme des lignes = volume du B/L
+        cibles[-1]["VOLUME TETRAX"] = round(volume - v * (n - 1), 3)
+
+
+def _poids_par_unite(lignes: list, wv: dict, poids, volume) -> None:
+    """Poids / volume écrits par VIN (tableaux Hyundai Glovis, Toyota LC79) au lieu
+    de la répartition égale — seulement si chaque ligne en a un et que la somme
+    retombe sur le total du B/L (sinon répartition égale gardée)."""
+    vehic = [l for l in lignes if l.get("CATEGORIE") != "Colis"]
+    if not vehic or any(l.get("CHÂSSIS") not in wv for l in vehic):
+        return
+    sw = sum(wv[l["CHÂSSIS"]][0] for l in vehic)
+    sv = sum(wv[l["CHÂSSIS"]][1] for l in vehic)
+    if not poids or abs(sw - poids) > 1 or (volume and abs(sv - volume) > 0.01):
+        return
+    for l in vehic:
+        w, v = wv[l["CHÂSSIS"]]
+        l["POIDS TETRAX (KG)"] = round(w)
+        l["VOLUME TETRAX"] = round(v, 3)
+    # écart d'arrondi (≤ 1 kg / 0,01 m³) sur la dernière ligne : somme = total du B/L
+    vehic[-1]["POIDS TETRAX (KG)"] += round(poids) - sum(l["POIDS TETRAX (KG)"] for l in vehic)
+    if volume:
+        vehic[-1]["VOLUME TETRAX"] = round(vehic[-1]["VOLUME TETRAX"] + volume
+                                           - sum(l["VOLUME TETRAX"] for l in vehic), 3)
 
 
 def _mol_rows(records, navire, voyage):
@@ -491,10 +533,20 @@ def _mol_rows(records, navire, voyage):
         ym = YEAR_RE.search(full_desc)
         annee = int(ym.group(1)) if ym else None
         etat = "Neuf" if NEW_RE.search(full_desc) else ("Usager" if USED_RE.search(full_desc) else "")
+        # Impression MOL native : marque / modèles / état / année résolus par le lecteur
+        nat = r.get("_nat") or {}
+        if nat:
+            marque = nat.get("marque") or marque
+            modele = nat.get("modele", modele)
+            model_by_ch, obs_models = nat.get("model_by_ch", {}), nat.get("obs_models", "")
+            etat = nat.get("etat", etat)
+            annee = nat.get("annee", annee)
         n_chassis = len(r["chassis"])
         n_declared = r["qty_declared"] or 0
         flag = ""
-        if n_chassis == 0:
+        if n_chassis == 0 and nat and n_declared:
+            flag = "chassis absent du manifeste - a completer"
+        elif n_chassis == 0:
             flag = "AUCUN CHASSIS EXTRAIT - a completer manuellement"
         elif r["type_declared"].startswith("VEHIC") and n_chassis != n_declared:
             flag = f"ecart quantite : {n_declared} declares vs {n_chassis} chassis extraits"
@@ -534,7 +586,12 @@ def _mol_rows(records, navire, voyage):
             for ch in r["chassis"]:
                 row = dict(base)
                 row["CHÂSSIS"] = ch
-                if ch in model_by_ch and len({m for _, m in groups}) > 1:
+                if nat:
+                    row["MODELE"] = model_by_ch.get(ch, modele)
+                    row["MARQUE & MODELE"] = f"{marque} {row['MODELE']}".strip()
+                    row["OBSERVATION"] = "; ".join(
+                        x for x in (flag, obs_models, nat.get("obs_by_ch", {}).get(ch, ""), nat.get("obs", "")) if x)
+                elif ch in model_by_ch and len({m for _, m in groups}) > 1:
                     row["MODELE"] = model_by_ch[ch]
                     row["MARQUE & MODELE"] = f"{marque} {model_by_ch[ch]}".strip()
                     if obs_models:
@@ -553,6 +610,14 @@ def _mol_rows(records, navire, voyage):
                                      "OBSERVATION": "colis sans chassis" if colis else
                                                     "chassis absent du manifeste - a completer",
                                      **({"CATEGORIE": "Colis"} if colis else {})})
+            elif nat and n_declared and not r["type_declared"].startswith("PACK"):
+                # Véhicules déclarés sans VIN (« AS PER ATTACHED SHEET ») : une ligne par véhicule
+                modeles = nat.get("modeles_sans_ch") or []
+                for k in range(n_declared):
+                    m_k = modeles[k] if len(modeles) == n_declared else modele
+                    rows.append({**base, "CHÂSSIS": "", "MODELE": m_k,
+                                 "MARQUE & MODELE": f"{marque} {m_k}".strip(),
+                                 "OBSERVATION": "; ".join(x for x in (flag, nat.get("obs", "")) if x)})
             else:
                 row = dict(base)
                 row["CHÂSSIS"] = ""
@@ -579,7 +644,7 @@ def _mol_rows(records, navire, voyage):
         # PACKAGE avec moins de châssis que de colis : le reste part en lignes Colis
         n_sup = n_declared - n_chassis if (n_chassis and r["type_declared"].startswith("PACK")) else 0
         if n_sup > 0:
-            libelles = [l.strip(" -") for l in r["desc_lines"] if re.match(r"^-\s*[A-Z]", l) and "UNIT" not in l.upper()]
+            libelles = nat.get("colis") or [l.strip(" -") for l in r["desc_lines"] if re.match(r"^-\s*[A-Z]", l) and "UNIT" not in l.upper()]
             warnings.append(f"B/L {r['bl']} : {n_declared} colis déclarés pour {n_chassis} châssis "
                             f"— {n_sup} ajoutés en lignes Colis.")
             for k in range(n_sup):
@@ -587,6 +652,8 @@ def _mol_rows(records, navire, voyage):
                 rows.append({**base, "CHÂSSIS": "", "MARQUE": "", "MODELE": lib, "MARQUE & MODELE": lib,
                              "OBSERVATION": "colis sans chassis", "CATEGORIE": "Colis"})
         _repartir_bl(rows[_debut:], r["weight"], r["volume"])
+        if nat.get("wv"):
+            _poids_par_unite(rows[_debut:], nat["wv"], r["weight"], r["volume"])
 
     if rows:
         df = pd.DataFrame(rows)
